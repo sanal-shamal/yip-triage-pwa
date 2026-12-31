@@ -29,7 +29,7 @@ class TriageRecord(BaseModel):
     routing: str
     next_step: str
     created_at: str
-
+    status: str = Field(default="open")
 
 TRIAGE_QUEUE: list[TriageRecord] = []
 NEXT_ID = 1
@@ -72,7 +72,7 @@ def create_triage(req: TriageRequest):
     NEXT_ID += 1
     return record
 
-    @app.patch("/triage/{item_id}/resolve", response_model=TriageRecord)
+@app.patch("/triage/{item_id}/resolve", response_model=TriageRecord)
 def resolve_triage(item_id: int):
     for item in TRIAGE_QUEUE:
         if item.id == item_id:
