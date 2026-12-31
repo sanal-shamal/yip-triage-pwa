@@ -12,6 +12,7 @@ type TriageRecord = {
   priority: string;
   routing: string;
   next_step: string;
+  status: string;
   created_at: string;
 };
 
@@ -22,6 +23,7 @@ export default function HomePage() {
   const [urgency, setUrgency] = useState("medium");
   const [items, setItems] = useState<TriageRecord[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [busyId, setBusyId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   async function loadInitial() {
@@ -69,6 +71,25 @@ export default function HomePage() {
       setError(err instanceof Error ? err.message : "Failed to submit");
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleResolve(id: number) {
+    setBusyId(id);
+    setError(null);
+    try {
+      const res = await fetch(`${API_BASE}/triage/${id}/resolve`, {
+        method: "PATCH",
+      });
+      if (!res.ok) {
+        throw new Error(`Resolve failed (${res.status})`);
+      }
+      const updated: TriageRecord = await res.json();
+      setItems((prev) => prev.map((row) => (row.id === id ? updated : row)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to resolve");
+    } finally {
+      setBusyId(null);
     }
   }
 
@@ -143,17 +164,27 @@ export default function HomePage() {
         ) : (
           <ul className="space-y-2">
             {items.map((item) => (
-              <li key={item.id} className="rounded border p-3">
-                <div className="flex items-center justify-between">
+              <li key={item.id} className="rounded border p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
                   <span className="font-medium">{item.title}</span>
                   <span className="rounded bg-neutral-100 px-2 py-0.5 text-xs font-semibold text-neutral-900">
-                    {item.priority} · {item.routing}
+                    {item.priority} · {item.routing} · {item.status}
                   </span>
                 </div>
-                <p className="mt-1 text-xs text-neutral-500">
+                <p className="text-xs text-neutral-500">
                   {item.category} · urgency: {item.urgency}
                 </p>
-                <p className="mt-1 text-sm">{item.next_step}</p>
+                <p className="text-sm">{item.next_step}</p>
+                {item.status !== "resolved" && (
+                  <button
+                    type="button"
+                    disabled={busyId === item.id}
+                    onClick={() => handleResolve(item.id)}
+                    className="rounded border px-3 py-1 text-xs font-medium disabled:opacity-50"
+                  >
+                    {busyId === item.id ? "Resolving..." : "Resolve"}
+                  </button>
+                )}
               </li>
             ))}
           </ul>

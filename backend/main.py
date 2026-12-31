@@ -71,3 +71,11 @@ def create_triage(req: TriageRequest):
     TRIAGE_QUEUE.insert(0, record)
     NEXT_ID += 1
     return record
+
+    @app.patch("/triage/{item_id}/resolve", response_model=TriageRecord)
+def resolve_triage(item_id: int):
+    for item in TRIAGE_QUEUE:
+        if item.id == item_id:
+            item.status = "resolved"
+            return item
+    raise HTTPException(status_code=404, detail="Triage item not found")
