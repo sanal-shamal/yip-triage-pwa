@@ -1,0 +1,4 @@
+backend/triage.db
+backend/triage.db-journal
+backend/triage.db-wal
+backend/triage.db-shm
