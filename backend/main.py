@@ -126,7 +126,7 @@ def compute_metrics(conn: sqlite3.Connection) -> Dict[str, Any]:
         "rooms_count": int(cfg.get("rooms_count", "4")), "doctors_count": int(cfg.get("doctors_count", "3")),
         "rush_hour": cfg.get("rush_hour", "0") == "1", "logs": logs,
     }
-    @app.on_event("startup")
+@app.on_event("startup")
 def startup() -> None: init_db()
 
 @app.get("/health")
