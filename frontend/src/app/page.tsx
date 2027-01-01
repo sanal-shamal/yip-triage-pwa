@@ -1,8 +1,8 @@
 ﻿"use client";
 
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useMemo, useState } from "react";
 
-const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
+type ScreenKey = "overview" | "intake" | "queue" | "routing" | "detail";
 
 type TriageRecord = {
   id: number;
@@ -12,16 +12,54 @@ type TriageRecord = {
   priority: string;
   routing: string;
   next_step: string;
-  status: string;
   created_at: string;
+  status: string;
 };
 
+const API_BASE = (
+  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000"
+).replace(/\/$/, "");
+
+const SCREENS: { key: ScreenKey; label: string }[] = [
+  { key: "overview", label: "Overview" },
+  { key: "intake", label: "Intake" },
+  { key: "queue", label: "Queue" },
+  { key: "routing", label: "Routing" },
+  { key: "detail", label: "Detail" },
+];
+
+function previewRouting(urgency: string) {
+  const u = urgency.toLowerCase().trim();
+  if (u === "high") {
+    return {
+      priority: "P1",
+      routing: "Immediate Lead Review",
+      nextStep: "Assign to triage lead and confirm owner within SLA.",
+    };
+  }
+  if (u === "low") {
+    return {
+      priority: "P3",
+      routing: "Backlog / Batch",
+      nextStep: "Log for next scheduled review window.",
+    };
+  }
+  return {
+    priority: "P2",
+    routing: "Active Queue",
+    nextStep: "Verify scope and assign to a working track today.",
+  };
+}
+
 export default function HomePage() {
+  const [screen, setScreen] = useState<ScreenKey>("overview");
   const [health, setHealth] = useState<string>("checking...");
   const [title, setTitle] = useState("");
   const [category, setCategory] = useState("operations");
   const [urgency, setUrgency] = useState("medium");
   const [items, setItems] = useState<TriageRecord[]>([]);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [queueFilter, setQueueFilter] = useState<"open" | "resolved" | "all">("open");
   const [submitting, setSubmitting] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -32,14 +70,20 @@ export default function HomePage() {
         fetch(`${API_BASE}/health`),
         fetch(`${API_BASE}/triage`),
       ]);
+
       if (healthRes.ok) {
         const h = await healthRes.json();
         setHealth(h.status ?? "ok");
       } else {
         setHealth("error");
       }
+
       if (listRes.ok) {
-        setItems(await listRes.json());
+        const rows: TriageRecord[] = await listRes.json();
+        setItems(rows);
+        if (rows.length > 0) {
+          setSelectedId((prev) => prev ?? rows[0].id);
+        }
       }
     } catch {
       setHealth("unreachable");
@@ -66,7 +110,9 @@ export default function HomePage() {
       }
       const created: TriageRecord = await res.json();
       setItems((prev) => [created, ...prev]);
+      setSelectedId(created.id);
       setTitle("");
+      setScreen("queue");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to submit");
     } finally {
@@ -93,103 +139,375 @@ export default function HomePage() {
     }
   }
 
+  const stats = useMemo(() => {
+    const openCount = items.filter((i) => i.status !== "resolved").length;
+    const resolvedCount = items.filter((i) => i.status === "resolved").length;
+    const p1Count = items.filter((i) => i.priority === "P1").length;
+    return { total: items.length, openCount, resolvedCount, p1Count };
+  }, [items]);
+
+  const filteredQueue = useMemo(() => {
+    if (queueFilter === "all") return items;
+    if (queueFilter === "resolved") {
+      return items.filter((i) => i.status === "resolved");
+    }
+    return items.filter((i) => i.status !== "resolved");
+  }, [items, queueFilter]);
+
+  const groupedByRouting = useMemo(() => {
+    const map = new Map<string, TriageRecord[]>();
+    for (const item of items) {
+      const key = item.routing || "Unrouted";
+      const list = map.get(key) ?? [];
+      list.push(item);
+      map.set(key, list);
+    }
+    return Array.from(map.entries());
+  }, [items]);
+
+  const selectedItem =
+    items.find((i) => i.id === selectedId) ?? items[0] ?? null;
+
+  const preview = previewRouting(urgency);
+
+  function openDetail(id: number) {
+    setSelectedId(id);
+    setScreen("detail");
+  }
+
   return (
-    <main className="mx-auto max-w-2xl p-6 space-y-6">
-      <header className="flex items-center justify-between border-b pb-4">
+    <main className="mx-auto flex min-h-screen max-w-2xl flex-col px-4 pb-24 pt-6 space-y-5">
+      <header className="flex items-center justify-between gap-3 border-b pb-4">
         <div>
-          <h1 className="text-2xl font-semibold">YIP 9.0 Triage</h1>
-          <p className="text-sm text-neutral-500">Guided intake &amp; routing</p>
+          <h1 className="text-xl font-semibold">YIP 9.0 Triage PWA</h1>
+          <p className="text-xs text-neutral-500">
+            Unified 5-screen triage &amp; patient flow workspace
+          </p>
         </div>
-        <span className="rounded bg-neutral-100 px-3 py-1 text-sm text-neutral-800">
-          Backend health: {health}
-        </span>
+        <button
+          type="button"
+          onClick={loadInitial}
+          className="rounded bg-neutral-100 px-3 py-1 text-xs font-medium text-neutral-800 hover:bg-neutral-200"
+        >
+          API: {health}
+        </button>
       </header>
 
-      <form onSubmit={handleSubmit} className="space-y-4 rounded border p-4">
-        <div>
-          <label className="block text-sm font-medium mb-1">Issue / Intake Title</label>
-          <input
-            className="w-full rounded border px-3 py-2 text-neutral-900"
-            placeholder="e.g., Mentor check-in schedule conflict"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            required
-          />
-        </div>
-
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <label className="block text-sm font-medium mb-1">Category</label>
-            <select
-              className="w-full rounded border px-3 py-2 text-neutral-900"
-              value={category}
-              onChange={(e) => setCategory(e.target.value)}
+      <nav
+        aria-label="Primary screens"
+        className="grid grid-cols-5 gap-1 rounded-lg border bg-neutral-50 p-1 text-xs font-medium"
+      >
+        {SCREENS.map((tab) => {
+          const active = screen === tab.key;
+          return (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() => setScreen(tab.key)}
+              className={`rounded-md py-2 transition ${
+                active
+                  ? "bg-neutral-900 text-white"
+                  : "text-neutral-700 hover:bg-neutral-200/70"
+              }`}
             >
-              <option value="operations">Operations</option>
-              <option value="onboarding">Onboarding</option>
-              <option value="support">Support</option>
-              <option value="general">General</option>
-            </select>
+              {tab.label}
+            </button>
+          );
+        })}
+      </nav>
+
+      {error && (
+        <div className="rounded border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700">
+          {error}
+        </div>
+      )}
+
+      {screen === "overview" && (
+        <section className="space-y-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="rounded border p-3">
+              <p className="text-xs text-neutral-500">Total</p>
+              <p className="text-2xl font-semibold">{stats.total}</p>
+            </div>
+            <div className="rounded border p-3">
+              <p className="text-xs text-neutral-500">Open</p>
+              <p className="text-2xl font-semibold">{stats.openCount}</p>
+            </div>
+            <div className="rounded border p-3">
+              <p className="text-xs text-neutral-500">Resolved</p>
+              <p className="text-2xl font-semibold">{stats.resolvedCount}</p>
+            </div>
+            <div className="rounded border p-3">
+              <p className="text-xs text-neutral-500">P1 Urgent</p>
+              <p className="text-2xl font-semibold">{stats.p1Count}</p>
+            </div>
           </div>
 
-          <div>
-            <label className="block text-sm font-medium mb-1">Urgency</label>
-            <select
-              className="w-full rounded border px-3 py-2 text-neutral-900"
-              value={urgency}
-              onChange={(e) => setUrgency(e.target.value)}
-            >
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-            </select>
+          <div className="rounded border p-4 space-y-3">
+            <h2 className="text-sm font-semibold">Quick Actions</h2>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => setScreen("intake")}
+                className="rounded bg-black px-4 py-2 text-sm font-medium text-white"
+              >
+                New Guided Intake
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setQueueFilter("open");
+                  setScreen("queue");
+                }}
+                className="rounded border px-4 py-2 text-sm font-medium"
+              >
+                View Open Queue ({stats.openCount})
+              </button>
+            </div>
           </div>
-        </div>
+        </section>
+      )}
 
-        {error && <p className="text-sm text-red-600">{error}</p>}
+      {screen === "intake" && (
+        <section className="space-y-4">
+          <form onSubmit={handleSubmit} className="space-y-4 rounded border p-4">
+            <div>
+              <label className="mb-1 block text-sm font-medium">
+                Issue / Intake Title
+              </label>
+              <input
+                className="w-full rounded border px-3 py-2 text-sm"
+                placeholder="e.g., Mentor check-in schedule conflict"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                required
+              />
+            </div>
 
-        <button
-          type="submit"
-          disabled={submitting}
-          className="rounded bg-black px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
-        >
-          {submitting ? "Triaging..." : "Submit Triage"}
-        </button>
-      </form>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block text-sm font-medium">Category</label>
+                <select
+                  className="w-full rounded border px-3 py-2 text-sm"
+                  value={category}
+                  onChange={(e) => setCategory(e.target.value)}
+                >
+                  <option value="operations">operations</option>
+                  <option value="onboarding">onboarding</option>
+                  <option value="support">support</option>
+                  <option value="general">general</option>
+                </select>
+              </div>
 
-      <section className="space-y-3">
-        <h2 className="text-lg font-medium">Queue ({items.length})</h2>
-        {items.length === 0 ? (
-          <p className="text-sm text-neutral-500">No items triaged yet.</p>
-        ) : (
-          <ul className="space-y-2">
-            {items.map((item) => (
-              <li key={item.id} className="rounded border p-3 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium">{item.title}</span>
-                  <span className="rounded bg-neutral-100 px-2 py-0.5 text-xs font-semibold text-neutral-900">
-                    {item.priority} · {item.routing} · {item.status}
+              <div>
+                <label className="mb-1 block text-sm font-medium">Urgency</label>
+                <select
+                  className="w-full rounded border px-3 py-2 text-sm"
+                  value={urgency}
+                  onChange={(e) => setUrgency(e.target.value)}
+                >
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="rounded bg-neutral-50 p-3 text-xs text-neutral-700 space-y-1">
+              <p className="font-medium">
+                Predicted Triage: {preview.priority} · {preview.routing}
+              </p>
+              <p>{preview.nextStep}</p>
+            </div>
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="rounded bg-black px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+            >
+              {submitting ? "Triaging..." : "Submit Triage"}
+            </button>
+          </form>
+        </section>
+      )}
+
+      {screen === "queue" && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-base font-semibold">
+              Queue ({filteredQueue.length})
+            </h2>
+            <div className="flex gap-1 text-xs">
+              {(["open", "resolved", "all"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setQueueFilter(mode)}
+                  className={`rounded border px-2.5 py-1 capitalize ${
+                    queueFilter === mode
+                      ? "bg-neutral-900 text-white border-neutral-900"
+                      : "bg-white text-neutral-700"
+                  }`}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {filteredQueue.length === 0 ? (
+            <p className="rounded border p-4 text-sm text-neutral-500">
+              No items in this filter.
+            </p>
+          ) : (
+            <ul className="space-y-2">
+              {filteredQueue.map((item) => (
+                <li key={item.id} className="rounded border p-3 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openDetail(item.id)}
+                      className="text-left font-medium hover:underline"
+                    >
+                      {item.title}
+                    </button>
+                    <span className="shrink-0 rounded bg-neutral-100 px-2 py-0.5 text-xs font-semibold">
+                      {item.priority} · {item.routing} · {item.status}
+                    </span>
+                  </div>
+                  <p className="text-xs text-neutral-500">
+                    {item.category} · urgency: {item.urgency}
+                  </p>
+                  <p className="text-sm text-neutral-700">{item.next_step}</p>
+                  <div className="flex items-center gap-2">
+                    {item.status !== "resolved" && (
+                      <button
+                        type="button"
+                        disabled={busyId === item.id}
+                        onClick={() => handleResolve(item.id)}
+                        className="rounded border px-3 py-1 text-xs font-medium disabled:opacity-50"
+                      >
+                        {busyId === item.id ? "Resolving..." : "Resolve"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => openDetail(item.id)}
+                      className="text-xs text-neutral-600 underline"
+                    >
+                      Inspect
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
+      {screen === "routing" && (
+        <section className="space-y-3">
+          <h2 className="text-base font-semibold">Routing &amp; Working Tracks</h2>
+          {groupedByRouting.length === 0 ? (
+            <p className="rounded border p-4 text-sm text-neutral-500">
+              No routed items yet.
+            </p>
+          ) : (
+            groupedByRouting.map(([track, rows]) => (
+              <div key={track} className="rounded border p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold">{track}</h3>
+                  <span className="rounded bg-neutral-100 px-2 py-0.5 text-xs">
+                    {rows.length}
                   </span>
                 </div>
-                <p className="text-xs text-neutral-500">
-                  {item.category} · urgency: {item.urgency}
-                </p>
-                <p className="text-sm">{item.next_step}</p>
-                {item.status !== "resolved" && (
-                  <button
-                    type="button"
-                    disabled={busyId === item.id}
-                    onClick={() => handleResolve(item.id)}
-                    className="rounded border px-3 py-1 text-xs font-medium disabled:opacity-50"
-                  >
-                    {busyId === item.id ? "Resolving..." : "Resolve"}
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
+                <ul className="space-y-1 text-sm">
+                  {rows.map((row) => (
+                    <li
+                      key={row.id}
+                      className="flex items-center justify-between border-t pt-1.5"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => openDetail(row.id)}
+                        className="text-left hover:underline"
+                      >
+                        {row.title}
+                      </button>
+                      <span className="text-xs text-neutral-500">
+                        {row.priority} · {row.status}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))
+          )}
+        </section>
+      )}
+
+      {screen === "detail" && (
+        <section className="space-y-4">
+          {selectedItem ? (
+            <div className="rounded border p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-lg font-semibold">{selectedItem.title}</h2>
+                <span className="rounded bg-neutral-100 px-2 py-0.5 text-xs font-semibold">
+                  #{selectedItem.id} · {selectedItem.status}
+                </span>
+              </div>
+              <dl className="grid grid-cols-2 gap-2 text-sm">
+                <div>
+                  <dt className="text-xs text-neutral-500">Priority</dt>
+                  <dd className="font-medium">{selectedItem.priority}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-neutral-500">Urgency</dt>
+                  <dd className="font-medium">{selectedItem.urgency}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-neutral-500">Category</dt>
+                  <dd className="font-medium">{selectedItem.category}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-neutral-500">Routing</dt>
+                  <dd className="font-medium">{selectedItem.routing}</dd>
+                </div>
+                <div className="col-span-2">
+                  <dt className="text-xs text-neutral-500">Next Step</dt>
+                  <dd>{selectedItem.next_step}</dd>
+                </div>
+                <div className="col-span-2">
+                  <dt className="text-xs text-neutral-500">Created At (UTC)</dt>
+                  <dd className="text-xs text-neutral-600">
+                    {selectedItem.created_at}
+                  </dd>
+                </div>
+              </dl>
+              {selectedItem.status !== "resolved" && (
+                <button
+                  type="button"
+                  disabled={busyId === selectedItem.id}
+                  onClick={() => handleResolve(selectedItem.id)}
+                  className="rounded bg-black px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+                >
+                  {busyId === selectedItem.id ? "Resolving..." : "Mark Resolved"}
+                </button>
+              )}
+            </div>
+          ) : (
+            <p className="rounded border p-4 text-sm text-neutral-500">
+              Select a triage item from Queue or Routing to inspect it.
+            </p>
+          )}
+
+          <div className="rounded border bg-neutral-50 p-3 text-xs text-neutral-600 space-y-1">
+            <p className="font-medium text-neutral-800">PWA &amp; API Diagnostics</p>
+            <p>API Base: {API_BASE}</p>
+            <p>Manifest: /manifest.webmanifest (id: &quot;/&quot;, purpose: &quot;any&quot;)</p>
+          </div>
+        </section>
+      )}
     </main>
   );
 }
