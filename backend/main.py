@@ -2,7 +2,7 @@
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -54,6 +54,7 @@ def init_db() -> None:
 
 init_db()
 
+
 class TriageRequest(BaseModel):
     title: str = Field(..., min_length=2, max_length=120)
     category: str = Field(default="general")
@@ -85,6 +86,7 @@ def evaluate_triage(req: TriageRequest) -> tuple[str, str, str]:
 def health():
     return {"status": "ok"}
 
+
 def _row_to_record(row: sqlite3.Row) -> TriageRecord:
     return TriageRecord(
         id=row["id"],
@@ -97,7 +99,8 @@ def _row_to_record(row: sqlite3.Row) -> TriageRecord:
         created_at=row["created_at"],
         status=row["status"],
     )
-    
+
+
 @app.get("/triage", response_model=list[TriageRecord])
 def list_triage():
     with get_db() as conn:
@@ -135,6 +138,7 @@ def create_triage(req: TriageRequest):
 
     return _row_to_record(row)
 
+
 @app.patch("/triage/{item_id}/resolve", response_model=TriageRecord)
 def resolve_triage(item_id: int):
     with get_db() as conn:
@@ -155,3 +159,16 @@ def resolve_triage(item_id: int):
     if row is None:
         raise HTTPException(status_code=404, detail="Triage item not found")
     return _row_to_record(row)
+
+
+@app.delete("/triage/{item_id}", status_code=204)
+def delete_triage(item_id: int):
+    with get_db() as conn:
+        cursor = conn.execute(
+            "DELETE FROM triage_items WHERE id = ?",
+            (item_id,),
+        )
+        conn.commit()
+
+    if cursor.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Triage item not found")
