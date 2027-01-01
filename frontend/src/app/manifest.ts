@@ -24,5 +24,18 @@ export default function manifest(): MetadataRoute.Manifest {
         purpose: "any",
       },
     ],
+    screenshots: [
+      {
+        src: "/screenshot-wide.png",
+        sizes: "1917x921",
+        type: "image/png",
+        form_factor: "wide",
+      },
+      {
+        src: "/screenshot-mobile.png",
+        sizes: "370x532",
+        type: "image/png",
+      },
+    ],
   };
 }
