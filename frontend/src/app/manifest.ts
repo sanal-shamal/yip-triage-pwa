@@ -33,7 +33,7 @@ export default function manifest(): MetadataRoute.Manifest {
       },
       {
         src: "/screenshot-mobile.png",
-        sizes: "370x532",
+        sizes: "1352x687",
         type: "image/png",
       },
     ],
