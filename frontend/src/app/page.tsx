@@ -1,6 +1,6 @@
 ﻿"use client";
 
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 
 type ScreenKey = "overview" | "intake" | "queue" | "routing" | "detail";
 
@@ -15,6 +15,16 @@ type TriageRecord = {
   created_at: string;
   status: string;
 };
+
+type OfflineIntakeItem = {
+  localId: string;
+  title: string;
+  category: string;
+  urgency: string;
+  createdAt: string;
+};
+
+const OFFLINE_QUEUE_KEY = "yip_triage_offline_queue_v1";
 
 const API_BASE = (
   process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000"
@@ -51,6 +61,27 @@ function previewRouting(urgency: string) {
   };
 }
 
+function readOfflineQueue(): OfflineIntakeItem[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_QUEUE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeOfflineQueue(queue: OfflineIntakeItem[]) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(queue));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export default function HomePage() {
   const [screen, setScreen] = useState<ScreenKey>("overview");
   const [health, setHealth] = useState<string>("checking...");
@@ -58,13 +89,17 @@ export default function HomePage() {
   const [category, setCategory] = useState("operations");
   const [urgency, setUrgency] = useState("medium");
   const [items, setItems] = useState<TriageRecord[]>([]);
+  const [offlineQueue, setOfflineQueue] = useState<OfflineIntakeItem[]>([]);
+  const [syncing, setSyncing] = useState(false);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [queueFilter, setQueueFilter] = useState<"open" | "resolved" | "all">("open");
   const [submitting, setSubmitting] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
-  async function loadInitial() {
+  const loadInitial = useCallback(async () => {
     try {
       const [healthRes, listRes] = await Promise.all([
         fetch(`${API_BASE}/health`),
@@ -88,22 +123,87 @@ export default function HomePage() {
     } catch {
       setHealth("unreachable");
     }
-  }
+  }, []);
+
+  const syncOfflineQueue = useCallback(async () => {
+    const pending = readOfflineQueue();
+    if (pending.length === 0) return;
+
+    setSyncing(true);
+    setError(null);
+    const remaining: OfflineIntakeItem[] = [];
+    const synced: TriageRecord[] = [];
+
+    for (const draft of pending) {
+      try {
+        const res = await fetch(`${API_BASE}/triage`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: draft.title,
+            category: draft.category,
+            urgency: draft.urgency,
+          }),
+        });
+        if (!res.ok) {
+          remaining.push(draft);
+          continue;
+        }
+        const created: TriageRecord = await res.json();
+        synced.push(created);
+      } catch {
+        remaining.push(draft);
+      }
+    }
+
+    writeOfflineQueue(remaining);
+    setOfflineQueue(remaining);
+
+    if (synced.length > 0) {
+      setItems((prev) => [...synced.reverse(), ...prev]);
+      setSelectedId((prev) => prev ?? synced[0].id);
+      setNotice(`Synced ${synced.length} offline item(s) to the server.`);
+      setHealth("ok");
+    }
+    if (remaining.length > 0) {
+      setError(`${remaining.length} offline item(s) still waiting to sync.`);
+    }
+    setSyncing(false);
+  }, []);
 
   useEffect(() => {
-    loadInitial();
-  }, []);
+    const stored = readOfflineQueue();
+    setOfflineQueue(stored);
+    loadInitial().then(() => {
+      if (stored.length > 0 && typeof navigator !== "undefined" && navigator.onLine) {
+        syncOfflineQueue();
+      }
+    });
+  }, [loadInitial, syncOfflineQueue]);
+
+  useEffect(() => {
+    const onOnline = () => {
+      loadInitial();
+      syncOfflineQueue();
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [loadInitial, syncOfflineQueue]);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!title.trim()) return;
+    const cleanTitle = title.trim();
+    if (!cleanTitle) return;
+
     setSubmitting(true);
     setError(null);
+    setNotice(null);
+
     try {
       const res = await fetch(`${API_BASE}/triage`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title, category, urgency }),
+        body: JSON.stringify({ title: cleanTitle, category, urgency }),
       });
       if (!res.ok) {
         throw new Error(`Request failed (${res.status})`);
@@ -112,9 +212,23 @@ export default function HomePage() {
       setItems((prev) => [created, ...prev]);
       setSelectedId(created.id);
       setTitle("");
+      setHealth("ok");
       setScreen("queue");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to submit");
+    } catch {
+      const draft: OfflineIntakeItem = {
+        localId: `offline-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        title: cleanTitle,
+        category,
+        urgency,
+        createdAt: new Date().toISOString(),
+      };
+      const nextQueue = [draft, ...readOfflineQueue()];
+      writeOfflineQueue(nextQueue);
+      setOfflineQueue(nextQueue);
+      setTitle("");
+      setHealth("unreachable");
+      setNotice("Saved to Offline Intake Queue. It will sync once the API is reachable.");
+      setScreen("queue");
     } finally {
       setSubmitting(false);
     }
@@ -123,6 +237,7 @@ export default function HomePage() {
   async function handleResolve(id: number) {
     setBusyId(id);
     setError(null);
+    setNotice(null);
     try {
       const res = await fetch(`${API_BASE}/triage/${id}/resolve`, {
         method: "PATCH",
@@ -137,6 +252,38 @@ export default function HomePage() {
     } finally {
       setBusyId(null);
     }
+  }
+
+  async function handleDelete(id: number) {
+    setDeletingId(id);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch(`${API_BASE}/triage/${id}`, {
+        method: "DELETE",
+      });
+      if (!res.ok && res.status !== 404) {
+        throw new Error(`Delete failed (${res.status})`);
+      }
+      setItems((prev) => {
+        const next = prev.filter((row) => row.id !== id);
+        if (selectedId === id) {
+          setSelectedId(next[0]?.id ?? null);
+        }
+        return next;
+      });
+      setNotice(`Deleted item #${id}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete");
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+  function handleRemoveOffline(localId: string) {
+    const nextQueue = offlineQueue.filter((item) => item.localId !== localId);
+    writeOfflineQueue(nextQueue);
+    setOfflineQueue(nextQueue);
   }
 
   const stats = useMemo(() => {
@@ -186,7 +333,10 @@ export default function HomePage() {
         </div>
         <button
           type="button"
-          onClick={loadInitial}
+          onClick={() => {
+            loadInitial();
+            syncOfflineQueue();
+          }}
           className="rounded bg-neutral-100 px-3 py-1 text-xs font-medium text-neutral-800 hover:bg-neutral-200"
         >
           API: {health}
@@ -215,6 +365,28 @@ export default function HomePage() {
           );
         })}
       </nav>
+
+      {offlineQueue.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+          <span>
+            <strong>{offlineQueue.length}</strong> offline intake item(s) waiting to sync.
+          </span>
+          <button
+            type="button"
+            disabled={syncing}
+            onClick={syncOfflineQueue}
+            className="rounded bg-amber-900 px-2.5 py-1 font-medium text-white disabled:opacity-50"
+          >
+            {syncing ? "Syncing..." : "Sync Now"}
+          </button>
+        </div>
+      )}
+
+      {notice && (
+        <div className="rounded border border-emerald-300 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
+          {notice}
+        </div>
+      )}
 
       {error && (
         <div className="rounded border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700">
@@ -330,9 +502,48 @@ export default function HomePage() {
           </form>
         </section>
       )}
-
       {screen === "queue" && (
-        <section className="space-y-3">
+        <section className="space-y-4">
+          {offlineQueue.length > 0 && (
+            <div className="space-y-2 rounded border border-amber-300 bg-amber-50/70 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-amber-900">
+                  Offline Intake Queue ({offlineQueue.length})
+                </h3>
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={syncOfflineQueue}
+                  className="rounded bg-amber-900 px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50"
+                >
+                  {syncing ? "Syncing..." : "Sync All"}
+                </button>
+              </div>
+              <ul className="space-y-2">
+                {offlineQueue.map((draft) => (
+                  <li
+                    key={draft.localId}
+                    className="flex items-center justify-between gap-2 rounded border border-amber-200 bg-white p-2.5 text-sm"
+                  >
+                    <div>
+                      <p className="font-medium">{draft.title}</p>
+                      <p className="text-xs text-neutral-500">
+                        {draft.category} · urgency: {draft.urgency} · queued offline
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveOffline(draft.localId)}
+                      className="rounded border border-red-200 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50"
+                    >
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-base font-semibold">
               Queue ({filteredQueue.length})
@@ -383,13 +594,21 @@ export default function HomePage() {
                     {item.status !== "resolved" && (
                       <button
                         type="button"
-                        disabled={busyId === item.id}
+                        disabled={busyId === item.id || deletingId === item.id}
                         onClick={() => handleResolve(item.id)}
                         className="rounded border px-3 py-1 text-xs font-medium disabled:opacity-50"
                       >
                         {busyId === item.id ? "Resolving..." : "Resolve"}
                       </button>
                     )}
+                    <button
+                      type="button"
+                      disabled={deletingId === item.id || busyId === item.id}
+                      onClick={() => handleDelete(item.id)}
+                      className="rounded border border-red-200 px-3 py-1 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                    >
+                      {deletingId === item.id ? "Deleting..." : "Delete"}
+                    </button>
                     <button
                       type="button"
                       onClick={() => openDetail(item.id)}
@@ -484,16 +703,26 @@ export default function HomePage() {
                   </dd>
                 </div>
               </dl>
-              {selectedItem.status !== "resolved" && (
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedItem.status !== "resolved" && (
+                  <button
+                    type="button"
+                    disabled={busyId === selectedItem.id || deletingId === selectedItem.id}
+                    onClick={() => handleResolve(selectedItem.id)}
+                    className="rounded bg-black px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+                  >
+                    {busyId === selectedItem.id ? "Resolving..." : "Mark Resolved"}
+                  </button>
+                )}
                 <button
                   type="button"
-                  disabled={busyId === selectedItem.id}
-                  onClick={() => handleResolve(selectedItem.id)}
-                  className="rounded bg-black px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+                  disabled={deletingId === selectedItem.id || busyId === selectedItem.id}
+                  onClick={() => handleDelete(selectedItem.id)}
+                  className="rounded border border-red-200 px-4 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
                 >
-                  {busyId === selectedItem.id ? "Resolving..." : "Mark Resolved"}
+                  {deletingId === selectedItem.id ? "Deleting..." : "Delete Item"}
                 </button>
-              )}
+              </div>
             </div>
           ) : (
             <p className="rounded border p-4 text-sm text-neutral-500">
