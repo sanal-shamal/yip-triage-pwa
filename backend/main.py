@@ -1,12 +1,26 @@
-﻿import json, os, sqlite3
+﻿import base64
+import json
+import os
+import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
+
+from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from vision_helper import analyze_triage_image
+
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
 DB_PATH = os.getenv("DATABASE_PATH", "triage.db")
-app = FastAPI(title="YIP 9.0 PS_MODERN_016 Triage API", version="1.0.0")
+ESCALATION_SOFT_MINUTES = int(os.getenv("ESCALATION_SOFT_MINUTES", "120"))  # 2h
+ESCALATION_HARD_MINUTES = int(os.getenv("ESCALATION_HARD_MINUTES", "240"))  # 4h
+ESCALATION_POLICY = f"{ESCALATION_SOFT_MINUTES // 60}h/{ESCALATION_HARD_MINUTES // 60}h"
+
+app = FastAPI(title="YIP 9.0 PS_MODERN_016 Triage API", version="1.2.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 class ConnectionManager:
@@ -112,14 +126,16 @@ def compute_metrics(conn: sqlite3.Connection) -> Dict[str, Any]:
     cfg = get_config_map(conn); all_rows = conn.execute("SELECT * FROM visits").fetchall()
     waiting = [r for r in all_rows if r["status"] == "waiting"]
     completed = [r for r in all_rows if r["status"] == "completed"]
-    esc_3hr = sum(1 for r in all_rows if r["current_level"] == "Yellow (Aged)")
-    esc_6hr = sum(1 for r in all_rows if r["current_level"] == "Red-Escalated")
+    esc_soft = sum(1 for r in all_rows if r["current_level"] == "Yellow (Aged)")
+    esc_hard = sum(1 for r in all_rows if r["current_level"] == "Red-Escalated")
     logs = [dict(r) for r in conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 40").fetchall()]
     total = len(all_rows)
     return {
         "total": total, "waiting": len(waiting), "completed": len(completed),
-        "escalated_3hr": esc_3hr, "escalated_6hr": esc_6hr,
-        "surge_alert": (esc_3hr + esc_6hr) >= 2 or esc_6hr >= 1,
+        "escalated_2hr": esc_soft, "escalated_4hr": esc_hard,
+        "escalated_3hr": esc_soft, "escalated_6hr": esc_hard,  # backward-compatible keys
+        "escalation_policy": ESCALATION_POLICY,
+        "surge_alert": (esc_soft + esc_hard) >= 2 or esc_hard >= 1,
         "triage_accuracy_pct": 94.2 if total == 0 else round(min(99.0, 88.0 + (len(completed) / max(1, total)) * 9.0), 1),
         "critical_first_assess_min": 6.4, "missed_critical_rate_pct": 0.0,
         "avg_wait_minutes": round(sum(r["wait_minutes"] for r in waiting) / max(1, len(waiting)), 1),
@@ -153,17 +169,10 @@ async def api_analyze_image(photo: UploadFile = File(...)) -> Dict[str, Any]:
     if not data:
         raise HTTPException(status_code=400, detail="Uploaded image is empty")
 
-    # Assistive cue heuristic based on filename (safe offline fallback for demo)
-    name = (photo.filename or "").lower()
-    if "wound" in name or "bleed" in name or "cut" in name:
-        flag, conf, note = "severe_wound", 0.86, "Possible severe wound/bleeding cue detected"
-    elif "yellow" in name or "jaundice" in name:
-        flag, conf, note = "jaundice", 0.82, "Possible jaundice/yellowing cue detected"
-    elif "pale" in name or "pallor" in name:
-        flag, conf, note = "pallor", 0.79, "Possible pallor cue detected"
-    else:
-        flag, conf, note = "none", 0.91, "No critical visual cue flagged; rely on vitals & symptoms"
-
+    vision = analyze_triage_image(data, photo.content_type)
+    flag = vision["visual_flag"]
+    conf = vision["confidence"]
+    note = f"{vision['findings']} — {vision['nurse_note']} ({vision['source']})"
     return {
         "filename": photo.filename,
         "size_bytes": len(data),
@@ -221,6 +230,62 @@ async def api_override(visit_id: int, payload: OverridePayload) -> Dict[str, Any
     await manager.broadcast({"type": "QUEUE_UPDATE", "queue": queue})
     return {"ok": True, "visit_id": visit_id, "level": payload.level}
 
+class RecheckVitalsPayload(BaseModel):
+    spo2: float
+    pulse: int
+    temp_c: float
+    systolic_bp: int
+    diastolic_bp: int
+    reason: Optional[str] = "Nurse vitals re-check"
+
+@app.post("/api/visits/{visit_id}/recheck")
+async def api_recheck_vitals(visit_id: int, payload: RecheckVitalsPayload) -> Dict[str, Any]:
+    if not (50 <= payload.spo2 <= 100 and 20 <= payload.pulse <= 260 and 30.0 <= payload.temp_c <= 44.0):
+        raise HTTPException(status_code=400, detail="Vitals out of safe range")
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM visits WHERE id = ?", (visit_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Not found")
+        try:
+            sym_list = json.loads(row["symptoms_json"]) if row["symptoms_json"] else []
+        except Exception:
+            sym_list = []
+        ev = evaluate_triage(
+            payload.spo2, payload.pulse, payload.temp_c,
+            payload.systolic_bp, payload.diastolic_bp, sym_list, row["image_flag"]
+        )
+        prev_level = row["current_level"]
+        new_level = ev["level"]
+        if row["is_108"] == 1 and row["base_level"] == "Red":
+            new_level = "Red"
+        elif prev_level == "Red-Escalated" and new_level in {"Green", "Yellow"}:
+            new_level = prev_level
+        elif prev_level == "Yellow (Aged)" and new_level == "Green":
+            new_level = prev_level
+
+        room = pick_room(conn, new_level) if new_level != prev_level else row["room"]
+        reasons = ev["reasons"] + (["108 Pre-Arrival Ambulance Alert"] if row["is_108"] == 1 else [])
+        conn.execute(
+            """UPDATE visits SET spo2 = ?, pulse = ?, temp_c = ?, systolic_bp = ?, diastolic_bp = ?,
+               current_level = ?, room = ?, reasons_json = ? WHERE id = ?""",
+            (payload.spo2, payload.pulse, payload.temp_c, payload.systolic_bp, payload.diastolic_bp,
+             new_level, room, json.dumps(reasons), visit_id),
+        )
+        add_audit(
+            conn, "RECHECK_VITALS",
+            f"{row['token']} {prev_level} -> {new_level} (SpO2 {payload.spo2}%, HR {payload.pulse}, BP {payload.systolic_bp}/{payload.diastolic_bp}) @ {room} ({payload.reason})"
+        )
+        conn.commit()
+        queue = serialize_queue(conn)
+    finally:
+        conn.close()
+    await manager.broadcast({
+        "type": "ALERT" if (new_level.startswith("Red") and prev_level != new_level) else "QUEUE_UPDATE",
+        "token": row["token"], "room": room, "is_108": row["is_108"], "queue": queue,
+    })
+    return {"ok": True, "visit_id": visit_id, "previous_level": prev_level, "level": new_level, "room": room, "reasons": reasons}
+
 @app.post("/api/complete/{visit_id}")
 async def api_complete(visit_id: int) -> Dict[str, Any]:
     conn = get_conn()
@@ -250,24 +315,24 @@ async def api_simulate_108() -> Dict[str, Any]:
     return {"ok": True, "token": token, "room": room}
 
 @app.post("/api/simulate/fast-forward")
-async def api_fast_forward(minutes: int = Query(190, ge=1, le=1440)) -> Dict[str, Any]:
+async def api_fast_forward(minutes: int = Query(ESCALATION_SOFT_MINUTES + 10, ge=1, le=1440)) -> Dict[str, Any]:
     conn = get_conn()
     try:
         rows = conn.execute("SELECT * FROM visits WHERE status = 'waiting'").fetchall()
-        p3 = p6 = 0
+        p_soft = p_hard = 0
         for r in rows:
             nw = int(r["wait_minutes"]) + minutes; lvl = r["current_level"]
             if not (r["base_level"] == "Red" and r["is_108"] == 1):
-                if nw > 360 and lvl != "Red": lvl = "Red-Escalated"; p6 += 1
-                elif nw > 180 and lvl == "Green": lvl = "Yellow (Aged)"; p3 += 1
+                if nw > ESCALATION_HARD_MINUTES and lvl != "Red": lvl = "Red-Escalated"; p_hard += 1
+                elif nw > ESCALATION_SOFT_MINUTES and lvl == "Green": lvl = "Yellow (Aged)"; p_soft += 1
             room = pick_room(conn, lvl) if lvl != r["current_level"] else r["room"]
             conn.execute("UPDATE visits SET wait_minutes = ?, current_level = ?, room = ? WHERE id = ?", (nw, lvl, room, r["id"]))
-        add_audit(conn, "FAST_FORWARD", f"+{minutes}m (3h:{p3}, 6h:{p6})")
+        add_audit(conn, "FAST_FORWARD", f"+{minutes}m ({ESCALATION_POLICY} policy | {ESCALATION_SOFT_MINUTES // 60}h:{p_soft}, {ESCALATION_HARD_MINUTES // 60}h:{p_hard})")
         conn.commit(); queue = serialize_queue(conn); metrics = compute_metrics(conn)
     finally: conn.close()
     payload = {"type": "ALERT", "token": "SURGE-BREACH", "room": "Overflow Bay", "is_108": 0, "queue": queue} if metrics["surge_alert"] else {"type": "ESCALATION", "queue": queue}
     await manager.broadcast(payload)
-    return {"ok": True, "minutes_added": minutes, "surge_alert": metrics["surge_alert"]}
+    return {"ok": True, "minutes_added": minutes, "policy": ESCALATION_POLICY, "surge_alert": metrics["surge_alert"]}
 
 class ConfigPayload(BaseModel):
     rooms_count: Optional[int] = None; doctors_count: Optional[int] = None; rush_hour: Optional[bool] = None
