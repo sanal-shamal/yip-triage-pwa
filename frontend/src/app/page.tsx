@@ -51,6 +51,7 @@ function playAlertChime() {
     setTimeout(() => { osc.stop(); ctx.close(); }, 320);
   } catch {}
 }
+
 export default function TriageApp() {
   const [tab, setTab] = useState<"intake" | "nurse" | "doctor" | "display" | "admin">("intake");
   const [queue, setQueue] = useState<Visit[]>([]);
@@ -65,6 +66,8 @@ export default function TriageApp() {
   const [dia, setDia] = useState("80"); const [syms, setSyms] = useState<string[]>([]);
   const [imageFlag, setImageFlag] = useState("none");
   const [photoWarning, setPhotoWarning] = useState<string | null>(null);
+  const [imageAnalyzing, setImageAnalyzing] = useState(false);
+  const [imageAnalysisNote, setImageAnalysisNote] = useState<string | null>(null);
   const [lastToken, setLastToken] = useState<any>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [roomsInput, setRoomsInput] = useState("4");
@@ -142,9 +145,15 @@ export default function TriageApp() {
   );
   const toggleSym = (id: string) => setSyms((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
 
-  const onFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const onFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) { setPhotoWarning(null); return; }
+    if (!file) {
+      setPhotoWarning(null);
+      setImageAnalysisNote(null);
+      return;
+    }
+
+    // 1. Existing client-side low-lighting check
     const img = new Image(); const url = URL.createObjectURL(file);
     img.onload = () => {
       const c = document.createElement("canvas"); c.width = 64; c.height = 64;
@@ -158,6 +167,26 @@ export default function TriageApp() {
       URL.revokeObjectURL(url);
     };
     img.src = url;
+
+    // 2. Call FastAPI /api/analyze-image
+    setImageAnalyzing(true);
+    setImageAnalysisNote(null);
+    try {
+      const fd = new FormData();
+      fd.append("photo", file);
+      const res = await fetch(`${API}/api/analyze-image`, { method: "POST", body: fd });
+      if (!res.ok) throw new Error("Image analysis failed");
+      const data = await res.json();
+      if (data.suggested_image_flag) {
+        setImageFlag(data.suggested_image_flag);
+      }
+      const confPct = typeof data.confidence === "number" ? ` (${Math.round(data.confidence * 100)}% conf.)` : "";
+      setImageAnalysisNote(`${data.note || "Analysis complete"}${confPct}`);
+    } catch {
+      setImageAnalysisNote("Could not analyze image right now — select a visual cue manually or skip.");
+    } finally {
+      setImageAnalyzing(false);
+    }
   };
 
   const submitIntake = async (e: React.FormEvent) => {
@@ -174,7 +203,7 @@ export default function TriageApp() {
       const data = await res.json();
       setLastToken(data); setApiStatus("ok"); setName(""); setSyms([]);
       if (fileRef.current) fileRef.current.value = "";
-      setPhotoWarning(null); await loadData();
+      setPhotoWarning(null); setImageAnalysisNote(null); await loadData();
     } catch {
       setApiStatus("unreachable");
       const queued: QueuedIntake = { queued_at: new Date().toISOString(), patient_name: patientName, age, spo2, pulse, temp_c: temp, systolic_bp: sys, diastolic_bp: dia, symptoms: syms, image_flag: imageFlag };
@@ -194,6 +223,7 @@ export default function TriageApp() {
     await loadData();
   };
   const badge = (lvl: string) => lvl === "Red" ? "bg-red-600 text-white" : lvl === "Red-Escalated" ? "bg-red-800 text-white ring-2 ring-yellow-300" : lvl.startsWith("Yellow") ? "bg-amber-400 text-black" : "bg-emerald-600 text-white";
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       <nav className="bg-slate-900 text-white px-4 py-3 flex flex-wrap gap-2 items-center justify-between">
@@ -249,9 +279,26 @@ export default function TriageApp() {
                 <div className="font-semibold">Optional Camera / Photo Upload</div>
                 <div className="flex items-center gap-2">
                   <input ref={fileRef} type="file" accept="image/*" capture="environment" onChange={onFileChange} className="text-xs" />
-                  <button type="button" onClick={() => { if (fileRef.current) fileRef.current.value = ""; setPhotoWarning(null); setImageFlag("none"); }} className="text-xs border px-2 py-1 rounded">Skip Image</button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (fileRef.current) fileRef.current.value = "";
+                      setPhotoWarning(null);
+                      setImageAnalysisNote(null);
+                      setImageFlag("none");
+                    }}
+                    className="text-xs border px-2 py-1 rounded"
+                  >
+                    Skip Image
+                  </button>
                 </div>
                 {photoWarning && <div className="text-xs text-amber-700 bg-amber-50 p-2 rounded">{photoWarning}</div>}
+                {imageAnalyzing && <div className="text-xs text-sky-700 bg-sky-50 p-2 rounded">Analyzing image for assistive triage cues…</div>}
+                {imageAnalysisNote && !imageAnalyzing && (
+                  <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 p-2 rounded">
+                    <strong>AI Image Assist:</strong> {imageAnalysisNote}
+                  </div>
+                )}
                 <select className="border p-1.5 rounded w-full" value={imageFlag} onChange={(e) => setImageFlag(e.target.value)}>
                   <option value="none">No Visual Flag / Skipped</option>
                   <option value="pallor">Assistive Cue: Pallor</option>

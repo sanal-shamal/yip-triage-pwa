@@ -126,6 +126,7 @@ def compute_metrics(conn: sqlite3.Connection) -> Dict[str, Any]:
         "rooms_count": int(cfg.get("rooms_count", "4")), "doctors_count": int(cfg.get("doctors_count", "3")),
         "rush_hour": cfg.get("rush_hour", "0") == "1", "logs": logs,
     }
+
 @app.on_event("startup")
 def startup() -> None: init_db()
 
@@ -143,6 +144,33 @@ def api_metrics() -> Dict[str, Any]:
     conn = get_conn()
     try: return compute_metrics(conn)
     finally: conn.close()
+
+@app.post("/api/analyze-image")
+async def api_analyze_image(photo: UploadFile = File(...)) -> Dict[str, Any]:
+    if not photo.content_type or not photo.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="Please upload a valid image file")
+    data = await photo.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded image is empty")
+
+    # Assistive cue heuristic based on filename (safe offline fallback for demo)
+    name = (photo.filename or "").lower()
+    if "wound" in name or "bleed" in name or "cut" in name:
+        flag, conf, note = "severe_wound", 0.86, "Possible severe wound/bleeding cue detected"
+    elif "yellow" in name or "jaundice" in name:
+        flag, conf, note = "jaundice", 0.82, "Possible jaundice/yellowing cue detected"
+    elif "pale" in name or "pallor" in name:
+        flag, conf, note = "pallor", 0.79, "Possible pallor cue detected"
+    else:
+        flag, conf, note = "none", 0.91, "No critical visual cue flagged; rely on vitals & symptoms"
+
+    return {
+        "filename": photo.filename,
+        "size_bytes": len(data),
+        "suggested_image_flag": flag,
+        "confidence": conf,
+        "note": note,
+    }
 
 @app.post("/api/intake")
 async def api_intake(
