@@ -37,7 +37,7 @@ function localRulePreview(spo2: number, pulse: number, tempC: number, sys: numbe
   const yellow = spo2 < 95 || pulse > 110 || tempC >= 38.5 || sys >= 150
     || syms.some((s) => ["high_fever", "persistent_vomiting", "dizziness"].includes(s));
   if (yellow) return { level: "Yellow", note: "Urgent evaluation queue" };
-  return { level: "Green", note: "Standard queue (3h -> Yellow Aged)" };
+  return { level: "Green", note: "Standard queue (2h -> Yellow Aged)" };
 }
 
 function playAlertChime() {
@@ -73,6 +73,16 @@ export default function TriageApp() {
   const [roomsInput, setRoomsInput] = useState("4");
   const [doctorsInput, setDoctorsInput] = useState("3");
   const [rushHour, setRushHour] = useState(false);
+
+  // Upgrade #2: Nurse vitals re-check modal state
+  const [recheckVisit, setRecheckVisit] = useState<Visit | null>(null);
+  const [rcSpo2, setRcSpo2] = useState("98");
+  const [rcPulse, setRcPulse] = useState("82");
+  const [rcTemp, setRcTemp] = useState("36.8");
+  const [rcSys, setRcSys] = useState("120");
+  const [rcDia, setRcDia] = useState("80");
+  const [rcReason, setRcReason] = useState("Charge nurse vitals re-check");
+  const [rcSubmitting, setRcSubmitting] = useState(false);
 
   const readOfflineQueue = useCallback((): QueuedIntake[] => {
     try { return JSON.parse(localStorage.getItem(OFFLINE_QUEUE_KEY) || "[]"); } catch { return []; }
@@ -153,7 +163,6 @@ export default function TriageApp() {
       return;
     }
 
-    // 1. Existing client-side low-lighting check
     const img = new Image(); const url = URL.createObjectURL(file);
     img.onload = () => {
       const c = document.createElement("canvas"); c.width = 64; c.height = 64;
@@ -168,7 +177,6 @@ export default function TriageApp() {
     };
     img.src = url;
 
-    // 2. Call FastAPI /api/analyze-image
     setImageAnalyzing(true);
     setImageAnalysisNote(null);
     try {
@@ -218,11 +226,53 @@ export default function TriageApp() {
     await fetch(`${API}/api/override/${id}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ level, reason: "Charge nurse override" }) });
     await loadData();
   };
+
+  const openRecheck = (v: Visit) => {
+    setRecheckVisit(v);
+    setRcSpo2(String(v.spo2));
+    setRcPulse(String(v.pulse));
+    setRcTemp(String(v.temp_c ?? 36.8));
+    setRcSys(String(v.systolic_bp ?? 120));
+    setRcDia(String(v.diastolic_bp ?? 80));
+    setRcReason("Charge nurse vitals re-check");
+  };
+
+  const submitRecheck = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!recheckVisit) return;
+    setRcSubmitting(true);
+    try {
+      const res = await fetch(`${API}/api/visits/${recheckVisit.id}/recheck`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          spo2: Number(rcSpo2),
+          pulse: Number(rcPulse),
+          temp_c: Number(rcTemp),
+          systolic_bp: Number(rcSys),
+          diastolic_bp: Number(rcDia),
+          reason: rcReason.trim() || "Charge nurse vitals re-check",
+        }),
+      });
+      if (!res.ok) throw new Error("Recheck failed");
+      const data = await res.json();
+      setSyncNotice(`Re-checked ${recheckVisit.token}: ${data.previous_level} -> ${data.level} @ ${data.room}`);
+      setTimeout(() => setSyncNotice(null), 6000);
+      setRecheckVisit(null);
+      await loadData();
+    } finally {
+      setRcSubmitting(false);
+    }
+  };
+
   const saveConfig = async () => {
     await fetch(`${API}/api/config`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rooms_count: Number(roomsInput) || 4, doctors_count: Number(doctorsInput) || 3, rush_hour: rushHour }) });
     await loadData();
   };
   const badge = (lvl: string) => lvl === "Red" ? "bg-red-600 text-white" : lvl === "Red-Escalated" ? "bg-red-800 text-white ring-2 ring-yellow-300" : lvl.startsWith("Yellow") ? "bg-amber-400 text-black" : "bg-emerald-600 text-white";
+
+  const escalatedSoft = metrics?.escalated_2hr ?? metrics?.escalated_3hr ?? 0;
+  const escalatedHard = metrics?.escalated_4hr ?? metrics?.escalated_6hr ?? 0;
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -325,7 +375,7 @@ export default function TriageApp() {
           <div className="bg-white p-5 rounded-xl shadow space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h1 className="text-xl font-bold capitalize">{tab} Queue ({queue.length} waiting)</h1>
-              <span className="text-xs text-slate-500">3h Green -&gt; Yellow (Aged) • 6h -&gt; Red-Escalated</span>
+              <span className="text-xs text-slate-500">2h Green -&gt; Yellow (Aged) • 4h -&gt; Red-Escalated</span>
             </div>
             <div className="space-y-2">
               {queue.map((v) => (
@@ -339,13 +389,18 @@ export default function TriageApp() {
                   </div>
                   <div className="flex items-center gap-2">
                     {tab === "nurse" && (
-                      <select value={v.current_level} onChange={(e) => overrideLevel(v.id, e.target.value)} className="border rounded px-2 py-1 text-xs">
-                        <option value="Green">Override: Green</option>
-                        <option value="Yellow">Override: Yellow</option>
-                        <option value="Yellow (Aged)">Override: Yellow (Aged)</option>
-                        <option value="Red">Override: Red</option>
-                        <option value="Red-Escalated">Override: Red-Escalated</option>
-                      </select>
+                      <>
+                        <button onClick={() => openRecheck(v)} className="border border-slate-300 px-2.5 py-1 rounded text-xs font-semibold hover:bg-slate-100">
+                          Re-check Vitals
+                        </button>
+                        <select value={v.current_level} onChange={(e) => overrideLevel(v.id, e.target.value)} className="border rounded px-2 py-1 text-xs">
+                          <option value="Green">Override: Green</option>
+                          <option value="Yellow">Override: Yellow</option>
+                          <option value="Yellow (Aged)">Override: Yellow (Aged)</option>
+                          <option value="Red">Override: Red</option>
+                          <option value="Red-Escalated">Override: Red-Escalated</option>
+                        </select>
+                      </>
                     )}
                     {tab === "doctor" && (
                       <button onClick={() => completeVisit(v.id)} className="bg-slate-900 text-white px-3 py-1.5 rounded text-sm hover:bg-slate-700">Complete Visit</button>
@@ -381,7 +436,7 @@ export default function TriageApp() {
           <div className="space-y-4">
             <div className="flex flex-wrap gap-2">
               <button onClick={async () => { await fetch(`${API}/api/simulate/108`, { method: "POST" }); await loadData(); }} className="bg-red-600 text-white px-4 py-2 rounded font-bold">Simulate 108 Ambulance Alert</button>
-              <button onClick={async () => { await fetch(`${API}/api/simulate/fast-forward?minutes=190`, { method: "POST" }); await loadData(); }} className="bg-amber-500 text-black px-4 py-2 rounded font-bold">Fast-Forward Clock +3 hrs (Test Escalation)</button>
+              <button onClick={async () => { await fetch(`${API}/api/simulate/fast-forward?minutes=130`, { method: "POST" }); await loadData(); }} className="bg-amber-500 text-black px-4 py-2 rounded font-bold">Fast-Forward Clock +2 hrs (Test Escalation)</button>
             </div>
             <div className="bg-white p-4 rounded shadow flex flex-wrap items-end gap-3 text-sm">
               <label>Rooms<input type="number" min={1} max={12} value={roomsInput} onChange={(e) => setRoomsInput(e.target.value)} className="border rounded px-2 py-1 ml-2 w-20" /></label>
@@ -390,14 +445,14 @@ export default function TriageApp() {
               <button onClick={saveConfig} className="bg-slate-900 text-white px-3 py-1.5 rounded font-semibold">Save Capacity</button>
             </div>
             {metrics?.surge_alert && (
-              <div className="bg-red-100 border border-red-400 text-red-800 p-3 rounded font-bold">CROWD / SURGE ALERT: Multiple patients hit 3 hr / 6 hr escalation thresholds. Open overflow room or call backup staff.</div>
+              <div className="bg-red-100 border border-red-400 text-red-800 p-3 rounded font-bold">CROWD / SURGE ALERT: Multiple patients hit 2 hr / 4 hr escalation thresholds. Open overflow room or call backup staff.</div>
             )}
             <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
               <div className="bg-white p-4 rounded shadow"><div className="text-xs text-slate-500">Total</div><div className="text-2xl font-bold">{metrics?.total ?? 0}</div></div>
               <div className="bg-white p-4 rounded shadow"><div className="text-xs text-slate-500">Waiting</div><div className="text-2xl font-bold">{metrics?.waiting ?? 0}</div></div>
               <div className="bg-white p-4 rounded shadow"><div className="text-xs text-slate-500">Completed</div><div className="text-2xl font-bold">{metrics?.completed ?? 0}</div></div>
-              <div className="bg-white p-4 rounded shadow"><div className="text-xs text-slate-500">3h Escalations</div><div className="text-2xl font-bold text-amber-600">{metrics?.escalated_3hr ?? 0}</div></div>
-              <div className="bg-white p-4 rounded shadow"><div className="text-xs text-slate-500">6h Breaches</div><div className="text-2xl font-bold text-red-600">{metrics?.escalated_6hr ?? 0}</div></div>
+              <div className="bg-white p-4 rounded shadow"><div className="text-xs text-slate-500">2h Escalations</div><div className="text-2xl font-bold text-amber-600">{escalatedSoft}</div></div>
+              <div className="bg-white p-4 rounded shadow"><div className="text-xs text-slate-500">4h Breaches</div><div className="text-2xl font-bold text-red-600">{escalatedHard}</div></div>
             </div>
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
               <div className="bg-white p-3 rounded shadow">Accuracy: <strong>{metrics?.triage_accuracy_pct ?? 94.2}%</strong></div>
@@ -416,6 +471,34 @@ export default function TriageApp() {
           </div>
         )}
       </main>
+
+      {recheckVisit && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
+          <form onSubmit={submitRecheck} className="bg-white rounded-xl shadow-lg p-5 w-full max-w-md space-y-3">
+            <h2 className="text-lg font-bold">Re-check Vitals — {recheckVisit.token}</h2>
+            <div className="text-xs text-slate-500">{recheckVisit.patient_name} • Current: {recheckVisit.current_level}</div>
+            <div className="grid grid-cols-3 gap-2 text-sm">
+              <label>SpO2 %<input className="border p-1.5 rounded w-full" value={rcSpo2} onChange={(e) => setRcSpo2(e.target.value)} /></label>
+              <label>Pulse<input className="border p-1.5 rounded w-full" value={rcPulse} onChange={(e) => setRcPulse(e.target.value)} /></label>
+              <label>Temp C<input className="border p-1.5 rounded w-full" value={rcTemp} onChange={(e) => setRcTemp(e.target.value)} /></label>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-sm">
+              <label>Systolic BP<input className="border p-1.5 rounded w-full" value={rcSys} onChange={(e) => setRcSys(e.target.value)} /></label>
+              <label>Diastolic BP<input className="border p-1.5 rounded w-full" value={rcDia} onChange={(e) => setRcDia(e.target.value)} /></label>
+            </div>
+            <label className="block text-sm">
+              Note / Reason
+              <input className="border p-1.5 rounded w-full mt-1" value={rcReason} onChange={(e) => setRcReason(e.target.value)} />
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setRecheckVisit(null)} className="border px-3 py-1.5 rounded text-sm">Cancel</button>
+              <button type="submit" disabled={rcSubmitting} className="bg-emerald-600 text-white px-4 py-1.5 rounded text-sm font-bold disabled:opacity-60">
+                {rcSubmitting ? "Re-scoring..." : "Re-score & Update"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
